@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import os
@@ -18,6 +19,8 @@ import uuid
 from data_store import ROOT, SOURCE, DICTIONARIES, METRICS, dump_json, iter_snapshots, make_changes, replay, snapshot_path
 
 API = "https://migracje.gov.pl/wp-json/udscmap/v1/"
+SCRAPE_DO_API = "https://api.scrape.do/"
+USE_SCRAPE_DO = ContextVar("use_scrape_do", default=False)
 FIELDS = {
     "decisions": "institution,country,caseType,decisionMarker",
     "applications": "institution,country,caseType",
@@ -33,12 +36,54 @@ LOOKUPS = {
 
 def get_json(endpoint: str, params: dict, insecure: bool):
     url = API + endpoint + "?" + urlencode({**params, "orderBy": uuid.uuid4().hex[:8]})
-    context = ssl._create_unverified_context() if insecure else ssl.create_default_context()
-    with urlopen(url, timeout=45, context=context) as response:
-        payload = json.load(response)
+    via_scrape_do = USE_SCRAPE_DO.get()
+    if via_scrape_do:
+        token = os.environ["SCRAPE_DO_TOKEN"]
+        request_url = SCRAPE_DO_API + "?" + urlencode({"token": token, "url": url, "geoCode": "pl"})
+        context = ssl.create_default_context()
+    else:
+        request_url = url
+        context = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+    try:
+        with urlopen(request_url, timeout=60 if via_scrape_do else 45, context=context) as response:
+            payload = json.load(response)
+    except HTTPError as error:
+        if not via_scrape_do:
+            raise
+        raise HTTPError(url, error.code, error.reason, error.headers, None) from None
+    except URLError as error:
+        if not via_scrape_do:
+            raise
+        raise URLError(f"Scrape.do request failed: {error.reason}") from None
     if not isinstance(payload, list) or (payload and not isinstance(payload[0], dict)):
+        if via_scrape_do:
+            raise ValueError(f"Unexpected Scrape.do response from {endpoint}")
         raise ValueError(f"Unexpected response from {endpoint}: {str(payload)[:180]}")
     return payload
+
+
+def retry_with_scrape_do(operation, retry_minutes: float = 15, **retry_options):
+    """Use direct access first, then at most two complete Scrape.do reads."""
+    attempt = 0
+    token_available = bool(os.environ.get("SCRAPE_DO_TOKEN"))
+
+    def try_source():
+        nonlocal attempt
+        attempt += 1
+        fallback = token_available and attempt in (2, 3)
+        if fallback:
+            print(f"Trying Scrape.do fallback {attempt - 1}/2 (Poland)", flush=True)
+        context_token = USE_SCRAPE_DO.set(fallback)
+        try:
+            return operation()
+        except HTTPError as error:
+            if attempt == 1 and token_available and error.code == 403:
+                raise URLError("Direct UdSC request was blocked (HTTP 403)") from None
+            raise
+        finally:
+            USE_SCRAPE_DO.reset(context_token)
+
+    return retry_source(try_source, retry_minutes, **retry_options)
 
 
 def fetch_metric(metric: str, year: int, insecure: bool):
@@ -189,7 +234,7 @@ def collect(year: int, insecure: bool = False, source: Path = SOURCE, dictionari
         labels = fetch_dictionaries(dictionaries, current, insecure) if any(changes.values()) else None
         return current, changes, labels
 
-    current, changes, labels = retry_source(read_source, retry_minutes)
+    current, changes, labels = retry_with_scrape_do(read_source, retry_minutes)
     if not any(changes.values()):
         print(f"No data change for {year}")
         return False
@@ -223,6 +268,6 @@ if __name__ == "__main__":
     if args.retry_minutes < 0:
         parser.error("--retry-minutes must be non-negative")
     if args.refresh_institutions:
-        retry_source(lambda: refresh_institutions_only(DICTIONARIES, args.insecure), args.retry_minutes)
+        retry_with_scrape_do(lambda: refresh_institutions_only(DICTIONARIES, args.insecure), args.retry_minutes)
     else:
         collect(args.year, args.insecure, retry_minutes=args.retry_minutes)

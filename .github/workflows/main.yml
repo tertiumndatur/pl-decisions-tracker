@@ -45,6 +45,8 @@ jobs:
 
       - name: Collect complete source snapshot
         id: collect
+        env:
+          SCRAPE_DO_TOKEN: ${{ secrets.SCRAPE_DO_TOKEN }}
         run: python3 scripts/collect.py --insecure
 
       - name: Diagnose UdSC connection
