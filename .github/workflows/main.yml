@@ -44,7 +44,28 @@ jobs:
           node-version: "20"
 
       - name: Collect complete source snapshot
+        id: collect
         run: python3 scripts/collect.py --insecure
+
+      - name: Diagnose UdSC connection
+        if: ${{ failure() && steps.collect.outcome == 'failure' }}
+        run: |
+          set +e
+          echo "UTC time: $(date -u +'%Y-%m-%d %H:%M:%S')"
+          echo "Runner: ${RUNNER_NAME:-unknown} (${RUNNER_OS:-unknown})"
+          echo "Public IPv4 address:"
+          curl -4 --fail --silent --show-error --connect-timeout 5 --max-time 10 https://api.ipify.org
+          echo
+          echo "UdSC DNS addresses:"
+          getent ahostsv4 migracje.gov.pl
+          echo "UdSC API connection:"
+          year="${YEAR:-$(date -u +%Y)}"
+          curl -4 --insecure --silent --show-error --output /dev/null \
+            --connect-timeout 10 --max-time 15 \
+            --write-out 'HTTP %{http_code}; remote IP %{remote_ip}; TCP connect %{time_connect}s; total %{time_total}s\n' \
+            "https://migracje.gov.pl/wp-json/udscmap/v1/decisions/poland?groupBy=&fields=total&year=${year}"
+          echo "UdSC curl exit code: $?"
+          exit 0
 
       - name: Build site from validated snapshots
         run: python3 scripts/build.py
