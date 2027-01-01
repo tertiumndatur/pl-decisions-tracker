@@ -34,6 +34,10 @@ LOOKUPS = {
 }
 
 
+class YearNotPublished(Exception):
+    """The source has not published any totals for the requested year."""
+
+
 def get_json(endpoint: str, params: dict, insecure: bool):
     url = API + endpoint + "?" + urlencode({**params, "orderBy": uuid.uuid4().hex[:8]})
     via_scrape_do = USE_SCRAPE_DO.get()
@@ -55,6 +59,9 @@ def get_json(endpoint: str, params: dict, insecure: bool):
         if not via_scrape_do:
             raise
         raise URLError(f"Scrape.do request failed: {error.reason}") from None
+    # UdSC represents an unpublished year's empty control total as [[]].
+    if payload == [[]] and endpoint.endswith("/poland") and params.get("groupBy") == "" and params.get("fields") == "total":
+        return []
     if not isinstance(payload, list) or (payload and not isinstance(payload[0], dict)):
         if via_scrape_do:
             raise ValueError(f"Unexpected Scrape.do response from {endpoint}")
@@ -174,13 +181,21 @@ def fetch_dictionaries(path: Path, current: dict, insecure: bool):
 
 def fetch_validated(year: int, insecure: bool):
     expected = {}
+    missing = []
     for metric in METRICS:
         rows = get_json(f"{metric}/poland", {"groupBy": "", "fields": "total", "year": year}, insecure)
+        if not rows:
+            missing.append(metric)
+            continue
         if len(rows) != 1 or "total" not in rows[0]:
             raise ValueError(f"Invalid {metric} control total")
         expected[metric] = int(rows[0]["total"])
         if expected[metric] < 0:
             raise ValueError(f"Negative {metric} control total")
+    if len(missing) == len(METRICS):
+        raise YearNotPublished(f"UdSC has not published data for {year}")
+    if missing:
+        raise ValueError(f"Missing {year} control totals for: {', '.join(missing)}")
 
     current = {metric: fetch_metric(metric, year, insecure) for metric in METRICS}
     for metric in METRICS:
@@ -234,7 +249,13 @@ def collect(year: int, insecure: bool = False, source: Path = SOURCE, dictionari
         labels = fetch_dictionaries(dictionaries, current, insecure) if any(changes.values()) else None
         return current, changes, labels
 
-    current, changes, labels = retry_with_scrape_do(read_source, retry_minutes)
+    try:
+        current, changes, labels = retry_with_scrape_do(read_source, retry_minutes)
+    except YearNotPublished:
+        if existing or year != datetime.now(timezone.utc).year:
+            raise
+        print(f"UdSC has not published data for {year}; keeping the latest available year")
+        return False
     if not any(changes.values()):
         print(f"No data change for {year}")
         return False

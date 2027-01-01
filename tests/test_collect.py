@@ -1,4 +1,6 @@
 import json
+from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -9,10 +11,45 @@ from urllib.error import HTTPError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from collect import collect, fetch_validated, reject_incomplete, retry_source  # noqa: E402
+from collect import YearNotPublished, collect, fetch_validated, get_json, reject_incomplete, retry_source  # noqa: E402
 
 
 class SourceRetryTests(unittest.TestCase):
+    def test_unpublished_control_total_shape_is_empty(self):
+        with patch("collect.urlopen", return_value=BytesIO(b"[[]]")):
+            rows = get_json("decisions/poland", {"groupBy": "", "fields": "total", "year": 2027}, False)
+        self.assertEqual(rows, [])
+
+    def test_all_unpublished_totals_skip_new_current_year(self):
+        year = datetime.now(timezone.utc).year
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "snapshots"
+            labels = Path(directory) / "dictionaries.json"
+            labels.write_text("{}", encoding="utf-8")
+            with patch("collect.get_json", return_value=[]):
+                self.assertFalse(collect(year, source=source, dictionaries=labels, retry_minutes=0))
+            self.assertFalse(source.exists())
+            self.assertEqual(json.loads(labels.read_text()), {})
+
+    def test_partial_unpublished_totals_remain_an_error(self):
+        def control_total(endpoint, params, insecure):
+            return [] if endpoint.startswith("decisions/") else [{"total": 1}]
+
+        with patch("collect.get_json", side_effect=control_total):
+            with self.assertRaisesRegex(ValueError, "Missing 2027 control totals for: decisions"):
+                fetch_validated(2027, False)
+
+    def test_unpublished_past_year_is_not_silently_skipped(self):
+        year = datetime.now(timezone.utc).year - 1
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "snapshots"
+            labels = Path(directory) / "dictionaries.json"
+            labels.write_text("{}", encoding="utf-8")
+            with patch("collect.fetch_validated", side_effect=YearNotPublished("unpublished")):
+                with self.assertRaises(YearNotPublished):
+                    collect(year, source=source, dictionaries=labels, retry_minutes=0)
+            self.assertFalse(source.exists())
+
     def test_rejects_catastrophic_drop_before_saving(self):
         previous = {"decisions": {(241, 810, 4, 6): 5000},
                     "applications": {(241, 810, 4): 7000},
@@ -55,7 +92,7 @@ class SourceRetryTests(unittest.TestCase):
 
     def test_permanent_http_error_is_not_retried(self):
         attempts = [0]
-        error = HTTPError("https://migracje.gov.pl/", 404, "missing", {}, None)
+        error = HTTPError("https://migracje.gov.pl/", 404, "missing", {}, BytesIO())
 
         def operation():
             attempts[0] += 1
@@ -70,7 +107,7 @@ class SourceRetryTests(unittest.TestCase):
 
     def test_retries_server_error(self):
         attempts = [0]
-        error = HTTPError("https://migracje.gov.pl/", 503, "unavailable", {}, None)
+        error = HTTPError("https://migracje.gov.pl/", 503, "unavailable", {}, BytesIO())
 
         def operation():
             attempts[0] += 1
@@ -91,6 +128,7 @@ class SourceRetryTests(unittest.TestCase):
         self.assertEqual(attempts[0], 2)
 
     def test_saves_snapshot_only_after_complete_source_read(self):
+        year = datetime.now(timezone.utc).year
         current = {
             "decisions": {(241, 810, 4, 6): 3},
             "applications": {(241, 810, 4): 5},
@@ -102,8 +140,8 @@ class SourceRetryTests(unittest.TestCase):
             labels.write_text("{}", encoding="utf-8")
             with patch("collect.fetch_validated", return_value=current), \
                     patch("collect.fetch_dictionaries", return_value={"ready": True}):
-                self.assertTrue(collect(2026, source=source, dictionaries=labels, retry_minutes=0))
-            files = list(source.glob("2026/*.json"))
+                self.assertTrue(collect(year, source=source, dictionaries=labels, retry_minutes=0))
+            files = list(source.glob(f"{year}/*.json"))
             self.assertEqual(len(files), 1)
             self.assertEqual(json.loads(files[0].read_text())["totals"],
                              {"decisions": 3, "applications": 5, "statuses": 7})

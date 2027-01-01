@@ -65,7 +65,7 @@ function unfilteredState() {
     mode: 'cumulative', range: 'all', zoom: null, showAll: false };
 }
 function defaultState() {
-  return { ...unfilteredState(), year: manifest?.years?.['2026'] ? '2026' : String(manifest?.latestYear ?? 2026),
+  return { ...unfilteredState(), year: String(manifest?.latestYear ?? 2026),
     country: '241', institution: '810', caseType: '4',
     series: { decisions: ['4', '11', '6'], applications: null }, mode: 'snapshot' };
 }
