@@ -16,9 +16,35 @@ from collect import YearNotPublished, collect, fetch_validated, get_json, reject
 
 class SourceRetryTests(unittest.TestCase):
     def test_unpublished_control_total_shape_is_empty(self):
-        with patch("collect.urlopen", return_value=BytesIO(b"[[]]")):
-            rows = get_json("decisions/poland", {"groupBy": "", "fields": "total", "year": 2027}, False)
-        self.assertEqual(rows, [])
+        for group_by, fields in (("", "total"), ("institution,country", "institution,country,total")):
+            with patch("collect.urlopen", return_value=BytesIO(b"[[]]")):
+                rows = get_json("decisions/poland", {"groupBy": group_by, "fields": fields, "year": 2027}, False)
+            self.assertEqual(rows, [])
+
+    def test_partial_new_year_uses_zero_only_for_empty_breakdowns(self):
+        year = datetime.now(timezone.utc).year
+
+        def partial_source(endpoint, params, insecure):
+            if endpoint.startswith(("decisions/", "applications/")):
+                return []
+            return [{"total": 7}] if params["groupBy"] == "" else [
+                {"institution": 810, "status": 2, "country": 241, "total": 7}]
+
+        with patch("collect.get_json", side_effect=partial_source):
+            current = fetch_validated(year, False, {"decisions", "applications"})
+        self.assertEqual(current["decisions"], {})
+        self.assertEqual(current["applications"], {})
+        self.assertEqual(dict(current["statuses"]), {(241, 810, 2): 7})
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "snapshots"
+            labels = Path(directory) / "dictionaries.json"
+            labels.write_text("{}", encoding="utf-8")
+            with patch("collect.get_json", side_effect=partial_source), \
+                    patch("collect.fetch_dictionaries", return_value={"ready": True}):
+                self.assertTrue(collect(year, source=source, dictionaries=labels, retry_minutes=0))
+            snapshot = json.loads(next((source / str(year)).glob("*.json")).read_text())
+            self.assertEqual(snapshot["totals"], {"decisions": 0, "applications": 0, "statuses": 7})
 
     def test_all_unpublished_totals_skip_new_current_year(self):
         year = datetime.now(timezone.utc).year
@@ -37,7 +63,7 @@ class SourceRetryTests(unittest.TestCase):
 
         with patch("collect.get_json", side_effect=control_total):
             with self.assertRaisesRegex(ValueError, "Missing 2027 control totals for: decisions"):
-                fetch_validated(2027, False)
+                fetch_validated(2027, False, {"applications"})
 
     def test_unpublished_past_year_is_not_silently_skipped(self):
         year = datetime.now(timezone.utc).year - 1
@@ -153,7 +179,7 @@ class SourceRetryTests(unittest.TestCase):
         def get_json(endpoint, params, insecure):
             return [{"total": totals[endpoint.split("/")[0]]}]
 
-        def fetch_metric(metric, year, insecure):
+        def fetch_metric(metric, year, insecure, allow_empty=False):
             count = totals[metric] - (1 if metric == "applications" else 0)
             return {(241, 810, 4): count}
 

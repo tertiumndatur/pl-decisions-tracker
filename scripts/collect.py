@@ -59,8 +59,8 @@ def get_json(endpoint: str, params: dict, insecure: bool):
         if not via_scrape_do:
             raise
         raise URLError(f"Scrape.do request failed: {error.reason}") from None
-    # UdSC represents an unpublished year's empty control total as [[]].
-    if payload == [[]] and endpoint.endswith("/poland") and params.get("groupBy") == "" and params.get("fields") == "total":
+    # UdSC represents an empty yearly result as [[]].
+    if payload == [[]] and endpoint.endswith("/poland") and "year" in params:
         return []
     if not isinstance(payload, list) or (payload and not isinstance(payload[0], dict)):
         if via_scrape_do:
@@ -93,12 +93,14 @@ def retry_with_scrape_do(operation, retry_minutes: float = 15, **retry_options):
     return retry_source(try_source, retry_minutes, **retry_options)
 
 
-def fetch_metric(metric: str, year: int, insecure: bool):
+def fetch_metric(metric: str, year: int, insecure: bool, allow_empty: bool = False):
     fields = FIELDS[metric]
     rows = get_json(f"{metric}/poland", {
         "groupBy": fields, "fields": fields + ",total", "year": year, "limit": -1,
     }, insecure)
     if not rows:
+        if allow_empty:
+            return {}
         raise ValueError(f"No {metric} data returned for {year}")
     keys = [name.strip() for name in fields.split(",")]
     canonical = ["country", "institution"] + (["status"] if metric == "statuses" else ["caseType"])
@@ -179,7 +181,7 @@ def fetch_dictionaries(path: Path, current: dict, insecure: bool):
     return dictionaries
 
 
-def fetch_validated(year: int, insecure: bool):
+def fetch_validated(year: int, insecure: bool, empty_metrics=()):
     expected = {}
     missing = []
     for metric in METRICS:
@@ -194,10 +196,12 @@ def fetch_validated(year: int, insecure: bool):
             raise ValueError(f"Negative {metric} control total")
     if len(missing) == len(METRICS):
         raise YearNotPublished(f"UdSC has not published data for {year}")
-    if missing:
+    if set(missing) - set(empty_metrics):
         raise ValueError(f"Missing {year} control totals for: {', '.join(missing)}")
+    for metric in missing:
+        expected[metric] = 0
 
-    current = {metric: fetch_metric(metric, year, insecure) for metric in METRICS}
+    current = {metric: fetch_metric(metric, year, insecure, allow_empty=metric in missing) for metric in METRICS}
     for metric in METRICS:
         if sum(current[metric].values()) != expected[metric]:
             raise ValueError(f"{metric} breakdown does not match the source total")
@@ -241,9 +245,10 @@ def collect(year: int, insecure: bool = False, source: Path = SOURCE, dictionari
             retry_minutes: float = 15):
     existing = list(iter_snapshots(source, year))
     previous = replay(existing) if existing else {metric: {} for metric in METRICS}
+    empty_metrics = {metric for metric in METRICS if not previous[metric]}
 
     def read_source():
-        current = fetch_validated(year, insecure)
+        current = fetch_validated(year, insecure, empty_metrics if year == datetime.now(timezone.utc).year else ())
         reject_incomplete(previous, current)
         changes = {metric: make_changes(previous[metric], current[metric]) for metric in METRICS}
         labels = fetch_dictionaries(dictionaries, current, insecure) if any(changes.values()) else None
